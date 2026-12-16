@@ -129,42 +129,72 @@ def test_tensor_png_roundtrip_and_alpha_stripping() -> None:
 
 
 def test_model_schema_validation_prevents_422_combinations() -> None:
+    called = False
+
+    def fail_if_called(*_a: Any, **_k: Any) -> FakeHttpResponse:
+        nonlocal called
+        called = True
+        raise AssertionError("HTTP call must not happen when validation fails")
+
+    guard_client = NsfwApiClient("sk-comfy", opener=fail_if_called)
+
     img_node = NSFWAPIGenerateImage()
     with pytest.raises(ValueError, match="aspect_ratio"):
-        img_node.generate(model="seedream-5.5", prompt="test", aspect_ratio="auto")
+        img_node.generate(model="seedream-5.5", prompt="test", aspect_ratio="auto", _client=guard_client)
     with pytest.raises(ValueError, match="output_format"):
-        img_node.generate(model="seedream-5.5", prompt="test", output_format="webp")
+        img_node.generate(model="seedream-5.5", prompt="test", output_format="webp", _client=guard_client)
+    # Must also catch invalid overrides passed via extra_input_json (assembled first, validated last)
+    with pytest.raises(ValueError, match="output_format"):
+        img_node.generate(
+            model="seedream-5.5",
+            prompt="test",
+            extra_input_json='{"output_format": "webp"}',
+            _client=guard_client,
+        )
     with pytest.raises(ValueError, match="resolution"):
-        img_node.generate(model="seedream-5.0-pro", prompt="test", resolution="4k")
+        img_node.generate(model="seedream-5.0-pro", prompt="test", resolution="4k", _client=guard_client)
     with pytest.raises(ValueError, match="resolution"):
-        img_node.generate(model="nano-banana-2.1", prompt="test", resolution="1.5k")
+        img_node.generate(model="nano-banana-2.1", prompt="test", resolution="1.5k", _client=guard_client)
     with pytest.raises(ValueError, match="Transparent"):
         img_node.generate(
             model="seedream-5.5",
             prompt="sticker",
             output_format="jpg",
             extra_input_json='{"background": "transparent"}',
+            _client=guard_client,
         )
 
     vid_node = NSFWAPIGenerateVideo()
     dummy_frame = np.zeros((1, 4, 4, 3), dtype=np.float32)
     with pytest.raises(ValueError, match="last_frame requires first_frame"):
-        vid_node.generate(model="seedance-2.0", prompt="test", last_frame=dummy_frame)
+        vid_node.generate(model="seedance-2.0", prompt="test", last_frame=dummy_frame, _client=guard_client)
     with pytest.raises(ValueError, match="resolution"):
-        vid_node.generate(model="seedance-2.0-fast", prompt="test", resolution="1080p")
+        vid_node.generate(model="seedance-2.0-fast", prompt="test", resolution="1080p", _client=guard_client)
     with pytest.raises(ValueError, match="resolution"):
-        vid_node.generate(model="wan-3.0", prompt="test", resolution="4k")
+        vid_node.generate(model="seedance-2.0-fast", prompt="test", resolution="4k", _client=guard_client)
+    # Must also catch invalid overrides passed via extra_input_json
+    with pytest.raises(ValueError, match="resolution"):
+        vid_node.generate(
+            model="seedance-2.0-fast",
+            prompt="test",
+            extra_input_json='{"resolution": "4k"}',
+            _client=guard_client,
+        )
+    with pytest.raises(ValueError, match="resolution"):
+        vid_node.generate(model="wan-3.0", prompt="test", resolution="4k", _client=guard_client)
     with pytest.raises(ValueError, match="duration"):
-        vid_node.generate(model="seedance-2.0", prompt="test", duration=20)
+        vid_node.generate(model="seedance-2.0", prompt="test", duration=20, _client=guard_client)
     with pytest.raises(ValueError, match="duration"):
-        vid_node.generate(model="seedance-2.0", prompt="test", duration=2)
+        vid_node.generate(model="seedance-2.0", prompt="test", duration=2, _client=guard_client)
     with pytest.raises(ValueError, match="reference_images"):
         vid_node.generate(
             model="seedance-2.0",
             prompt="test",
             first_frame=dummy_frame,
             extra_input_json='{"reference_images": ["https://example.com/ref.png"]}',
+            _client=guard_client,
         )
+    assert called is False
 
 
 def test_generate_image_node_with_img2img_upload() -> None:
@@ -364,3 +394,44 @@ def test_http_error_parsing_and_failed_task() -> None:
     node = NSFWAPIGenerateImage()
     with pytest.raises(NsfwApiNodeError, match="full refund issued"):
         node.generate(model="seedream-5.5", prompt="test", poll_interval_sec=0.01, _client=fail_client)
+
+
+def test_slow_chunked_response_and_download_timeout() -> None:
+    class FakeSock:
+        def __init__(self) -> None:
+            self.timeouts: list[float] = []
+
+        def settimeout(self, t: float) -> None:
+            self.timeouts.append(t)
+
+    class SlowChunkedResponse:
+        def __init__(self, chunks: list[bytes], delay: float = 0.02) -> None:
+            self._chunks = list(chunks)
+            self._delay = delay
+            self._sock = FakeSock()
+
+        def read(self, size: int = -1) -> bytes:
+            if not self._chunks:
+                return b""
+            time.sleep(self._delay)
+            return self._chunks.pop(0)
+
+        def __enter__(self) -> SlowChunkedResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    json_resp = SlowChunkedResponse([b'{"id":"task_1",', b'"status":"success"}'], delay=0.02)
+    client = NsfwApiClient("sk-comfy", timeout=0.025, opener=lambda *_a, **_k: json_resp)
+    with pytest.raises(NsfwApiNodeError) as exc_json:
+        client.get_task("task_1")
+    assert exc_json.value.code == "timeout"
+    assert json_resp._sock.timeouts and json_resp._sock.timeouts[0] <= 0.03
+
+    dl_resp = SlowChunkedResponse([b"part1", b"part2", b"part3"], delay=0.02)
+    dl_client = NsfwApiClient("sk-comfy", opener=lambda *_a, **_k: dl_resp)
+    with pytest.raises(NsfwApiNodeError) as exc_dl:
+        dl_client.download_bytes("https://cdn.nsfwapi.io/results/clip.mp4", timeout=0.025)
+    assert exc_dl.value.code == "timeout"
+    assert dl_resp._sock.timeouts and dl_resp._sock.timeouts[0] <= 0.03

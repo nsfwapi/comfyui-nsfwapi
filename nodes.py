@@ -264,50 +264,66 @@ def _validate_and_build_image_input(
     extra: dict[str, Any],
 ) -> dict[str, Any]:
     spec = IMAGE_MODEL_SPECS.get(model)
-    payload: dict[str, Any] = {}
 
+    # 1. Assemble the complete payload first (widget values + extra overrides).
+    payload: dict[str, Any] = {}
     clean_prompt = (prompt or "").strip()
     if clean_prompt:
         payload["prompt"] = clean_prompt
-    elif spec and spec["requires_prompt"] and "prompt" not in extra:
-        raise ValueError(f"Model '{model}' requires a non-empty prompt.")
-
     if aspect_ratio and aspect_ratio != "default":
-        if spec and aspect_ratio not in spec["aspect_ratios"]:
-            allowed = ", ".join(sorted(spec["aspect_ratios"]))
-            raise ValueError(f"Model '{model}' does not support aspect_ratio '{aspect_ratio}' (allowed: {allowed}).")
         payload["aspect_ratio"] = aspect_ratio
-
     if resolution and resolution != "default":
-        if spec:
-            mapped = spec["resolutions"].get(resolution.lower())
-            if not mapped:
-                allowed = ", ".join(sorted(spec["resolutions"].values()))
-                raise ValueError(f"Model '{model}' does not support resolution '{resolution}' (allowed: {allowed}).")
-            payload["resolution"] = mapped
-        else:
-            payload["resolution"] = resolution
-
+        payload["resolution"] = resolution
     if output_format and output_format != "default":
-        if spec and output_format not in spec["output_formats"]:
-            allowed = ", ".join(sorted(spec["output_formats"]))
-            raise ValueError(f"Model '{model}' does not support output_format '{output_format}' (allowed: {allowed}).")
         payload["output_format"] = output_format
-
-    if spec and image_count > spec["max_images"]:
-        raise ValueError(f"Model '{model}' accepts at most {spec['max_images']} input images (got {image_count}).")
 
     payload.update(extra)
 
-    if spec and payload.get("background") == "transparent":
-        if payload.get("output_format") == "jpg":
-            raise ValueError("Transparent background cannot be combined with output_format 'jpg'.")
-        if spec["transparent_needs_single_input"]:
-            total_imgs = image_count + (len(payload["image_urls"]) if isinstance(payload.get("image_urls"), list) else 0)
-            if total_imgs != 1:
-                raise ValueError(f"Model '{model}' with transparent background requires exactly 1 PNG input image.")
-            if payload.get("output_format") not in ("png", "webp"):
-                raise ValueError(f"Model '{model}' with transparent background requires output_format 'png' or 'webp'.")
+    # Normalize nano-banana-2.1 resolution casing if given in lowercase (e.g. "2k" -> "2K").
+    if spec and isinstance(payload.get("resolution"), str):
+        mapped = spec["resolutions"].get(payload["resolution"].lower())
+        if mapped:
+            payload["resolution"] = mapped
+
+    # 2. Validate the final assembled payload once (never mutated for these fields afterwards).
+    if spec:
+        final_prompt = payload.get("prompt")
+        if spec["requires_prompt"] and (not isinstance(final_prompt, str) or not final_prompt.strip()):
+            raise ValueError(f"Model '{model}' requires a non-empty prompt.")
+
+        if "aspect_ratio" in payload:
+            ar = payload["aspect_ratio"]
+            if ar not in spec["aspect_ratios"]:
+                allowed = ", ".join(sorted(spec["aspect_ratios"]))
+                raise ValueError(f"Model '{model}' does not support aspect_ratio '{ar}' (allowed: {allowed}).")
+
+        if "resolution" in payload:
+            res = payload["resolution"]
+            if res not in spec["resolutions"].values():
+                allowed = ", ".join(sorted(spec["resolutions"].values()))
+                raise ValueError(f"Model '{model}' does not support resolution '{res}' (allowed: {allowed}).")
+
+        if "output_format" in payload:
+            fmt = payload["output_format"]
+            if fmt not in spec["output_formats"]:
+                allowed = ", ".join(sorted(spec["output_formats"]))
+                raise ValueError(f"Model '{model}' does not support output_format '{fmt}' (allowed: {allowed}).")
+
+        extra_urls = payload.get("image_urls")
+        if image_count > 0 and extra_urls is not None:
+            raise ValueError("Do not pass `image_urls` in extra_input_json when the `image` input is connected.")
+        total_imgs = image_count if image_count > 0 else (len(extra_urls) if isinstance(extra_urls, list) else 0)
+        if total_imgs > spec["max_images"]:
+            raise ValueError(f"Model '{model}' accepts at most {spec['max_images']} input images (got {total_imgs}).")
+
+        if payload.get("background") == "transparent":
+            if payload.get("output_format") == "jpg":
+                raise ValueError("Transparent background cannot be combined with output_format 'jpg'.")
+            if spec["transparent_needs_single_input"]:
+                if total_imgs != 1:
+                    raise ValueError(f"Model '{model}' with transparent background requires exactly 1 PNG input image.")
+                if payload.get("output_format") not in ("png", "webp"):
+                    raise ValueError(f"Model '{model}' with transparent background requires output_format 'png' or 'webp'.")
 
     return payload
 
@@ -335,16 +351,15 @@ def _validate_and_build_video_input(
             raise ValueError(f"Model '{model}' does not support draft_task_id.")
         if has_first_frame or has_last_frame:
             raise ValueError("draft_task_id cannot be combined with first_frame or last_frame.")
-        payload: dict[str, Any] = dict(extra)
+        payload: dict[str, Any] = {}
         if resolution and resolution != "default":
             payload["resolution"] = resolution
+        payload.update(extra)
         if payload.get("resolution") not in ("1080p", "4k"):
             raise ValueError("seedance-2.5 draft_task_id requires resolution '1080p' or '4k'.")
         return payload
 
-    if has_first_frame and any(f in extra for f in _REFERENCE_MEDIA_FIELDS):
-        raise ValueError("first_frame (image_urls) cannot be combined with reference_images/reference_videos/reference_audios.")
-
+    # 1. Assemble the complete payload first (widget values + extra overrides).
     payload = {}
     clean_prompt = (prompt or "").strip()
     if clean_prompt:
@@ -352,40 +367,59 @@ def _validate_and_build_video_input(
 
     is_edit_mode = extra.get("omni_reference_task_type") == "edit"
     if not is_edit_mode or duration == -1:
-        dur = int(duration)
-        if spec:
-            if dur != -1 and not (spec["min_duration"] <= dur <= spec["max_duration"]):
-                raise ValueError(
-                    f"Model '{model}' requires duration -1 or {spec['min_duration']}..{spec['max_duration']} seconds (got {dur})."
-                )
-        payload["duration"] = dur
+        payload["duration"] = int(duration)
 
     payload["generate_audio"] = bool(generate_audio)
 
     if resolution and resolution != "default":
-        if spec and resolution not in spec["resolutions"]:
-            allowed = ", ".join(sorted(spec["resolutions"]))
-            raise ValueError(f"Model '{model}' does not support resolution '{resolution}' (allowed: {allowed}).")
         payload["resolution"] = resolution
-
     if aspect_ratio and aspect_ratio != "default":
-        if spec and aspect_ratio not in spec["aspect_ratios"]:
-            allowed = ", ".join(sorted(spec["aspect_ratios"]))
-            raise ValueError(f"Model '{model}' does not support aspect_ratio '{aspect_ratio}' (allowed: {allowed}).")
         payload["aspect_ratio"] = aspect_ratio
-
     if seed >= 0:
         payload["seed"] = int(seed)
 
     payload.update(extra)
 
-    if spec and payload.get("draft") is True and payload.get("resolution") != "480p":
-        raise ValueError("seedance-2.5 draft mode requires resolution '480p'.")
+    # 2. Validate the final assembled payload once (never mutated for these fields afterwards).
+    if has_first_frame and "image_urls" in extra:
+        raise ValueError("Do not pass `image_urls` in extra_input_json when `first_frame` is connected.")
+    if has_last_frame and "last_image" in extra:
+        raise ValueError("Do not pass `last_image` in extra_input_json when `last_frame` is connected.")
+
+    has_image_urls = has_first_frame or bool(payload.get("image_urls"))
+    if payload.get("last_image") and not has_image_urls:
+        raise ValueError("last_image requires a first frame in image_urls / first_frame.")
+    if has_image_urls and any(payload.get(f) for f in _REFERENCE_MEDIA_FIELDS):
+        raise ValueError("first_frame (image_urls) cannot be combined with reference_images/reference_videos/reference_audios.")
+
+    if spec:
+        if "duration" in payload:
+            dur = payload["duration"]
+            if not isinstance(dur, int) or isinstance(dur, bool) or (
+                dur != -1 and not (spec["min_duration"] <= dur <= spec["max_duration"])
+            ):
+                raise ValueError(
+                    f"Model '{model}' requires duration -1 or {spec['min_duration']}..{spec['max_duration']} seconds (got {dur})."
+                )
+
+        if "resolution" in payload:
+            res = payload["resolution"]
+            if res not in spec["resolutions"]:
+                allowed = ", ".join(sorted(spec["resolutions"]))
+                raise ValueError(f"Model '{model}' does not support resolution '{res}' (allowed: {allowed}).")
+
+        if "aspect_ratio" in payload:
+            ar = payload["aspect_ratio"]
+            if ar not in spec["aspect_ratios"]:
+                allowed = ", ".join(sorted(spec["aspect_ratios"]))
+                raise ValueError(f"Model '{model}' does not support aspect_ratio '{ar}' (allowed: {allowed}).")
+
+        if payload.get("draft") is True and payload.get("resolution") != "480p":
+            raise ValueError("seedance-2.5 draft mode requires resolution '480p'.")
 
     has_any_driver = bool(
         payload.get("prompt")
-        or has_first_frame
-        or payload.get("image_urls")
+        or has_image_urls
         or any(payload.get(f) for f in _REFERENCE_MEDIA_FIELDS)
         or payload.get("reference_document")
         or payload.get("reference_webpage")
@@ -524,7 +558,7 @@ class NSFWAPIGenerateImage:
         urls = _assert_task_succeeded(final_task)
 
         check_comfy_interrupted()
-        downloaded = [client.download_bytes(u, deadline=deadline) for u in urls]
+        downloaded = [client.download_bytes(u, deadline=deadline, check_cancelled=check_comfy_interrupted) for u in urls]
         tensor = image_bytes_to_tensor(downloaded)
         return (tensor, urls[0], task_id)
 
@@ -680,7 +714,7 @@ class NSFWAPIGenerateVideo:
         video_url = urls[0]
 
         check_comfy_interrupted()
-        video_bytes = client.download_bytes(video_url, deadline=deadline)
+        video_bytes = client.download_bytes(video_url, deadline=deadline, check_cancelled=check_comfy_interrupted)
         target_dir = _default_video_output_dir(output_dir)
         safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in task_id)
         ext = _video_extension_from_url(video_url)

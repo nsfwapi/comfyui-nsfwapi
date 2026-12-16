@@ -134,6 +134,60 @@ def _parse_error_payload(status: int, raw: bytes) -> NsfwApiNodeError:
     return NsfwApiNodeError(message, status=status, code=code, details=details)
 
 
+def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
+    """Best-effort tighten the underlying socket timeout before each streamed read."""
+    if remaining <= 0:
+        return
+    candidates = [
+        getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None),
+        getattr(getattr(resp, "raw", None), "_sock", None),
+        getattr(resp, "_sock", None),
+    ]
+    for sock in candidates:
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(remaining)
+            except OSError:
+                pass
+            return
+
+
+def _read_stream_with_deadline(
+    resp: Any,
+    *,
+    eff_deadline: Optional[float],
+    check_cancelled: Optional[Callable[[], None]] = None,
+    timeout_message: str = "NSFW API request timed out.",
+    chunk_size: int = 65536,
+) -> bytes:
+    """Read an HTTP response stream in chunks while enforcing deadline and cancellation."""
+    chunks: list[bytes] = []
+    while True:
+        if check_cancelled is not None:
+            check_cancelled()
+        if eff_deadline is not None:
+            left = eff_deadline - time.monotonic()
+            if left <= 0:
+                raise NsfwApiNodeError(timeout_message, status=0, code="timeout")
+            _set_response_socket_timeout(resp, left)
+        try:
+            chunk = resp.read(chunk_size)
+        except TypeError:
+            # Compatibility fallback for simple test mocks with zero-arg read()
+            chunk = resp.read()
+            if eff_deadline is not None and (eff_deadline - time.monotonic()) <= 0:
+                raise NsfwApiNodeError(timeout_message, status=0, code="timeout")
+            if chunk:
+                chunks.append(chunk)
+            break
+        if eff_deadline is not None and (eff_deadline - time.monotonic()) <= 0:
+            raise NsfwApiNodeError(timeout_message, status=0, code="timeout")
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class NsfwApiClient:
     """Lightweight stdlib HTTP client for NSFW API `/api/v1` endpoints."""
 
@@ -151,14 +205,22 @@ class NsfwApiClient:
         self._timeout = timeout
         self._opener = opener or urllib.request.urlopen
 
-    def _effective_timeout(self, timeout: Optional[float], deadline: Optional[float]) -> float:
+    def _effective_timeout_and_deadline(
+        self, timeout: Optional[float], deadline: Optional[float]
+    ) -> tuple[float, Optional[float]]:
         base = self._timeout if timeout is None else timeout
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
+        own_deadline = (time.monotonic() + base) if base > 0 else None
+        if deadline is not None and own_deadline is not None:
+            eff_deadline: Optional[float] = min(deadline, own_deadline)
+        else:
+            eff_deadline = deadline if deadline is not None else own_deadline
+
+        if eff_deadline is not None:
+            remaining = eff_deadline - time.monotonic()
             if remaining <= 0:
                 raise NsfwApiNodeError("NSFW API request timed out.", status=0, code="timeout")
-            return min(base, remaining) if base > 0 else remaining
-        return base
+            return remaining, eff_deadline
+        return base, None
 
     def _request_json(
         self,
@@ -170,8 +232,9 @@ class NsfwApiClient:
         extra_headers: Optional[dict[str, str]] = None,
         timeout: Optional[float] = None,
         deadline: Optional[float] = None,
+        check_cancelled: Optional[Callable[[], None]] = None,
     ) -> dict[str, Any]:
-        eff_timeout = self._effective_timeout(timeout, deadline)
+        eff_timeout, eff_deadline = self._effective_timeout_and_deadline(timeout, deadline)
         url = f"{self._base_url}{path}"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -186,12 +249,17 @@ class NsfwApiClient:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with self._opener(req, timeout=eff_timeout) as resp:
-                raw = resp.read()
-                if deadline is not None and (deadline - time.monotonic()) <= 0:
-                    raise NsfwApiNodeError("NSFW API request timed out.", status=0, code="timeout")
+                raw = _read_stream_with_deadline(
+                    resp,
+                    eff_deadline=eff_deadline,
+                    check_cancelled=check_cancelled,
+                    timeout_message="NSFW API request timed out.",
+                )
                 if not raw:
                     return {}
                 return json.loads(raw.decode("utf-8"))
+        except NsfwApiNodeError:
+            raise
         except urllib.error.HTTPError as exc:
             raw = exc.read()
             raise _parse_error_payload(exc.code, raw) from exc
@@ -255,12 +323,19 @@ class NsfwApiClient:
             deadline=deadline,
         )
 
-    def get_task(self, task_id: str, *, deadline: Optional[float] = None) -> dict[str, Any]:
+    def get_task(
+        self,
+        task_id: str,
+        *,
+        deadline: Optional[float] = None,
+        check_cancelled: Optional[Callable[[], None]] = None,
+    ) -> dict[str, Any]:
         """Fetch a task from `GET /api/v1/tasks/{id}`."""
         return self._request_json(
             "GET",
             f"/tasks/{urllib.parse.quote(task_id, safe='')}",
             deadline=deadline,
+            check_cancelled=check_cancelled,
         )
 
     def wait_task(
@@ -285,7 +360,7 @@ class NsfwApiClient:
                     code="timeout",
                 )
 
-            task = self.get_task(task_id, deadline=eff_deadline)
+            task = self.get_task(task_id, deadline=eff_deadline, check_cancelled=check_cancelled)
             status = task.get("status")
             if status in ("success", "fail"):
                 return task
@@ -313,9 +388,10 @@ class NsfwApiClient:
         *,
         timeout: float = 120.0,
         deadline: Optional[float] = None,
+        check_cancelled: Optional[Callable[[], None]] = None,
     ) -> bytes:
-        """Download a generated result asset without sending API credentials."""
-        eff_timeout = self._effective_timeout(timeout, deadline)
+        """Download a generated result asset in chunks without sending API credentials."""
+        eff_timeout, eff_deadline = self._effective_timeout_and_deadline(timeout, deadline)
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "comfyui-nsfwapi/0.1.0"},
@@ -323,7 +399,14 @@ class NsfwApiClient:
         )
         try:
             with self._opener(req, timeout=eff_timeout) as resp:
-                return resp.read()
+                return _read_stream_with_deadline(
+                    resp,
+                    eff_deadline=eff_deadline,
+                    check_cancelled=check_cancelled,
+                    timeout_message="Timed out downloading generated asset.",
+                )
+        except NsfwApiNodeError:
+            raise
         except urllib.error.HTTPError as exc:
             raise NsfwApiNodeError(
                 f"Failed to download generated asset (HTTP {exc.code}).",
