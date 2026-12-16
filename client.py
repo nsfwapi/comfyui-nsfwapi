@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 DEFAULT_BASE_URL = "https://nsfwapi.io/api/v1"
+DEFAULT_KEY_FILE = Path.home() / ".config" / "nsfwapi" / "api_key"
 
 
 class NsfwApiNodeError(RuntimeError):
@@ -30,15 +33,39 @@ class NsfwApiNodeError(RuntimeError):
         self.details = details
 
 
-def resolve_api_key(api_key: str = "") -> str:
-    """Resolve API key from explicit parameter or `NSFWAPI_KEY` environment variable."""
-    key = (api_key or "").strip() or os.environ.get("NSFWAPI_KEY", "").strip()
-    if not key:
-        raise ValueError(
-            "NSFW API key is not configured. Set the NSFWAPI_KEY environment variable "
-            "(recommended) or enter a key in the node's api_key field."
-        )
-    return key
+def resolve_api_key(*, key_file: Optional[Path] = None) -> str:
+    """Resolve API key from `NSFWAPI_KEY` env var or local `~/.config/nsfwapi/api_key` file.
+
+    API keys are intentionally never accepted as ComfyUI node widget inputs so they
+    cannot leak into exported workflow JSON or PNG metadata.
+    """
+    env_key = os.environ.get("NSFWAPI_KEY", "").strip()
+    if env_key:
+        return env_key
+
+    path = key_file if key_file is not None else DEFAULT_KEY_FILE
+    try:
+        if path.is_file():
+            file_key = path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+            if file_key:
+                return file_key
+    except (OSError, IndexError):
+        pass
+
+    raise ValueError(
+        "NSFW API key is not configured. Set the NSFWAPI_KEY environment variable "
+        "or place your key in ~/.config/nsfwapi/api_key (chmod 600)."
+    )
+
+
+def resolve_base_url() -> str:
+    """Resolve API base URL from `NSFWAPI_BASE_URL` env var, defaulting to `https://nsfwapi.io/api/v1`.
+
+    Base URL is intentionally never accepted as a ComfyUI node widget input so shared
+    workflows cannot redirect credentials to an untrusted host.
+    """
+    env_url = os.environ.get("NSFWAPI_BASE_URL", "").strip()
+    return (env_url or DEFAULT_BASE_URL).rstrip("/")
 
 
 def encode_multipart_formdata(
@@ -112,16 +139,26 @@ class NsfwApiClient:
 
     def __init__(
         self,
-        api_key: str = "",
+        api_key: Optional[str] = None,
         *,
-        base_url: str = DEFAULT_BASE_URL,
+        base_url: Optional[str] = None,
         timeout: float = 60.0,
+        key_file: Optional[Path] = None,
         opener: Optional[Callable[..., Any]] = None,
     ) -> None:
-        self._api_key = resolve_api_key(api_key)
-        self._base_url = (base_url or DEFAULT_BASE_URL).strip().rstrip("/")
+        self._api_key = (api_key.strip() if api_key else resolve_api_key(key_file=key_file))
+        self._base_url = (base_url.strip().rstrip("/") if base_url else resolve_base_url())
         self._timeout = timeout
         self._opener = opener or urllib.request.urlopen
+
+    def _effective_timeout(self, timeout: Optional[float], deadline: Optional[float]) -> float:
+        base = self._timeout if timeout is None else timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NsfwApiNodeError("NSFW API request timed out.", status=0, code="timeout")
+            return min(base, remaining) if base > 0 else remaining
+        return base
 
     def _request_json(
         self,
@@ -131,7 +168,10 @@ class NsfwApiClient:
         body: Optional[bytes] = None,
         content_type: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
+        timeout: Optional[float] = None,
+        deadline: Optional[float] = None,
     ) -> dict[str, Any]:
+        eff_timeout = self._effective_timeout(timeout, deadline)
         url = f"{self._base_url}{path}"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -145,15 +185,21 @@ class NsfwApiClient:
 
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with self._opener(req, timeout=self._timeout) as resp:
+            with self._opener(req, timeout=eff_timeout) as resp:
                 raw = resp.read()
+                if deadline is not None and (deadline - time.monotonic()) <= 0:
+                    raise NsfwApiNodeError("NSFW API request timed out.", status=0, code="timeout")
                 if not raw:
                     return {}
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raw = exc.read()
             raise _parse_error_payload(exc.code, raw) from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise NsfwApiNodeError("NSFW API request timed out.", status=0, code="timeout") from exc
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise NsfwApiNodeError("NSFW API request timed out.", status=0, code="timeout") from exc
             raise NsfwApiNodeError(
                 f"Network error contacting NSFW API: {exc.reason}",
                 status=0,
@@ -168,12 +214,18 @@ class NsfwApiClient:
         content_type: str = "image/png",
         model: Optional[str] = None,
         field: Optional[str] = None,
+        deadline: Optional[float] = None,
     ) -> dict[str, Any]:
         """Upload raw image bytes to `POST /api/v1/files` as multipart/form-data."""
+        has_model = bool(model and model.strip())
+        has_field = bool(field and field.strip())
+        if has_model != has_field:
+            raise ValueError("`model` and `field` must be provided together (or both omitted).")
+
         fields: list[tuple[str, str]] = []
-        if model and field:
-            fields.append(("model", model))
-            fields.append(("field", field))
+        if has_model and has_field:
+            fields.append(("model", model.strip()))  # type: ignore[union-attr]
+            fields.append(("field", field.strip()))  # type: ignore[union-attr]
         body, header_ct = encode_multipart_formdata(
             fields=fields,
             file_field="file",
@@ -181,7 +233,7 @@ class NsfwApiClient:
             content_type=content_type,
             file_bytes=data,
         )
-        return self._request_json("POST", "/files", body=body, content_type=header_ct)
+        return self._request_json("POST", "/files", body=body, content_type=header_ct, deadline=deadline)
 
     def create_task(
         self,
@@ -189,6 +241,7 @@ class NsfwApiClient:
         input_payload: dict[str, Any],
         *,
         idempotency_key: Optional[str] = None,
+        deadline: Optional[float] = None,
     ) -> dict[str, Any]:
         """Submit a task to `POST /api/v1/tasks`."""
         payload = json.dumps({"model": model, "input": input_payload}).encode("utf-8")
@@ -199,11 +252,16 @@ class NsfwApiClient:
             body=payload,
             content_type="application/json",
             extra_headers=headers,
+            deadline=deadline,
         )
 
-    def get_task(self, task_id: str) -> dict[str, Any]:
+    def get_task(self, task_id: str, *, deadline: Optional[float] = None) -> dict[str, Any]:
         """Fetch a task from `GET /api/v1/tasks/{id}`."""
-        return self._request_json("GET", f"/tasks/{urllib.parse.quote(task_id, safe='')}")
+        return self._request_json(
+            "GET",
+            f"/tasks/{urllib.parse.quote(task_id, safe='')}",
+            deadline=deadline,
+        )
 
     def wait_task(
         self,
@@ -211,32 +269,60 @@ class NsfwApiClient:
         *,
         poll_interval: float = 2.0,
         timeout: float = 300.0,
+        deadline: Optional[float] = None,
+        check_cancelled: Optional[Callable[[], None]] = None,
     ) -> dict[str, Any]:
-        """Poll a task until it reaches `success` or `fail`."""
-        deadline = time.monotonic() + timeout
+        """Poll a task until it reaches `success` or `fail`, enforcing a strict total deadline."""
+        eff_deadline = deadline if deadline is not None else (time.monotonic() + timeout)
         while True:
-            task = self.get_task(task_id)
-            status = task.get("status")
-            if status in ("success", "fail"):
-                return task
-            remaining = deadline - time.monotonic()
+            if check_cancelled is not None:
+                check_cancelled()
+            remaining = eff_deadline - time.monotonic()
             if remaining <= 0:
                 raise NsfwApiNodeError(
-                    f"Task {task_id} timed out after {timeout:.0f}s (last status: {status}).",
+                    f"Task {task_id} timed out after {timeout:.2f}s.",
                     status=0,
                     code="timeout",
                 )
-            time.sleep(min(max(poll_interval, 0.1), remaining))
 
-    def download_bytes(self, url: str, *, timeout: float = 120.0) -> bytes:
+            task = self.get_task(task_id, deadline=eff_deadline)
+            status = task.get("status")
+            if status in ("success", "fail"):
+                return task
+
+            remaining = eff_deadline - time.monotonic()
+            if remaining <= 0:
+                raise NsfwApiNodeError(
+                    f"Task {task_id} timed out after {timeout:.2f}s (last status: {status}).",
+                    status=0,
+                    code="timeout",
+                )
+
+            sleep_until = min(time.monotonic() + max(poll_interval, 0.01), eff_deadline)
+            while True:
+                if check_cancelled is not None:
+                    check_cancelled()
+                left = sleep_until - time.monotonic()
+                if left <= 0:
+                    break
+                time.sleep(min(0.2, left))
+
+    def download_bytes(
+        self,
+        url: str,
+        *,
+        timeout: float = 120.0,
+        deadline: Optional[float] = None,
+    ) -> bytes:
         """Download a generated result asset without sending API credentials."""
+        eff_timeout = self._effective_timeout(timeout, deadline)
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "comfyui-nsfwapi/0.1.0"},
             method="GET",
         )
         try:
-            with self._opener(req, timeout=timeout) as resp:
+            with self._opener(req, timeout=eff_timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
             raise NsfwApiNodeError(
@@ -244,7 +330,11 @@ class NsfwApiClient:
                 status=exc.code,
                 code="download_failed",
             ) from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise NsfwApiNodeError("Timed out downloading generated asset.", status=0, code="timeout") from exc
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise NsfwApiNodeError("Timed out downloading generated asset.", status=0, code="timeout") from exc
             raise NsfwApiNodeError(
                 f"Network error downloading generated asset: {exc.reason}",
                 status=0,

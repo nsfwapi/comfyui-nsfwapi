@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import tempfile
+import time
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -23,9 +23,9 @@ except ImportError:  # pragma: no cover - available inside ComfyUI runtime
     folder_paths = None
 
 try:
-    from .client import DEFAULT_BASE_URL, NsfwApiClient, NsfwApiNodeError
+    from .client import NsfwApiClient, NsfwApiNodeError
 except ImportError:
-    from client import DEFAULT_BASE_URL, NsfwApiClient, NsfwApiNodeError
+    from client import NsfwApiClient, NsfwApiNodeError
 
 IMAGE_MODELS = [
     "seedream-5.5",
@@ -42,6 +42,106 @@ VIDEO_MODELS = [
     "wan-3.0-prime",
 ]
 
+# Contract constraints mirrored from live NSFW API model schemas to catch invalid
+# parameter combinations locally before uploading files or returning HTTP 422.
+_SEEDREAM_RATIOS = {"16:9", "9:16", "4:3", "3:4", "1:1", "21:9", "3:2", "2:3"}
+_NANO_BANANA_RATIOS = {
+    "auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4",
+    "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1",
+}
+
+IMAGE_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "seedream-5.5": {
+        "aspect_ratios": _SEEDREAM_RATIOS,
+        "resolutions": {"1k": "1k", "1.5k": "1.5k", "2k": "2k", "4k": "4k"},
+        "output_formats": {"png", "jpg"},
+        "max_images": 10,
+        "requires_prompt": True,
+        "transparent_needs_single_input": False,
+    },
+    "seedream-5.0-pro": {
+        "aspect_ratios": _SEEDREAM_RATIOS,
+        "resolutions": {"1k": "1k", "1.5k": "1.5k", "2k": "2k"},
+        "output_formats": {"png", "jpg", "webp"},
+        "max_images": 10,
+        "requires_prompt": True,
+        "transparent_needs_single_input": True,
+    },
+    "nano-banana-2.1": {
+        "aspect_ratios": _NANO_BANANA_RATIOS,
+        "resolutions": {"1k": "1K", "2k": "2K", "4k": "4K"},
+        "output_formats": {"jpg", "png"},
+        "max_images": 10,
+        "requires_prompt": True,
+        "transparent_needs_single_input": False,
+    },
+}
+
+_VIDEO_RATIOS = {"16:9", "9:16", "4:3", "3:4", "1:1", "21:9", "adaptive"}
+_REFERENCE_MEDIA_FIELDS = ("reference_images", "reference_videos", "reference_audios")
+
+VIDEO_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "seedance-2.5": {
+        "resolutions": {"480p", "720p", "1080p", "4k"},
+        "min_duration": 4,
+        "max_duration": 30,
+        "aspect_ratios": _VIDEO_RATIOS,
+        "strip_alpha": False,
+        "supports_draft": True,
+    },
+    "seedance-2.0": {
+        "resolutions": {"480p", "720p", "1080p", "4k"},
+        "min_duration": 4,
+        "max_duration": 15,
+        "aspect_ratios": _VIDEO_RATIOS,
+        "strip_alpha": False,
+        "supports_draft": False,
+    },
+    "seedance-2.0-fast": {
+        "resolutions": {"480p", "720p"},
+        "min_duration": 4,
+        "max_duration": 15,
+        "aspect_ratios": _VIDEO_RATIOS,
+        "strip_alpha": False,
+        "supports_draft": False,
+    },
+    "seedance-2.0-mini": {
+        "resolutions": {"480p", "720p"},
+        "min_duration": 4,
+        "max_duration": 15,
+        "aspect_ratios": _VIDEO_RATIOS,
+        "strip_alpha": False,
+        "supports_draft": False,
+    },
+    "wan-3.0": {
+        "resolutions": {"480p", "720p", "1080p"},
+        "min_duration": 2,
+        "max_duration": 30,
+        "aspect_ratios": _VIDEO_RATIOS,
+        "strip_alpha": True,
+        "supports_draft": False,
+    },
+    "wan-3.0-prime": {
+        "resolutions": {"480p", "720p", "1080p"},
+        "min_duration": 2,
+        "max_duration": 30,
+        "aspect_ratios": _VIDEO_RATIOS,
+        "strip_alpha": True,
+        "supports_draft": False,
+    },
+}
+
+
+def check_comfy_interrupted() -> None:
+    """Honor ComfyUI's cancel/interrupt button when running inside ComfyUI."""
+    try:
+        import comfy.model_management as mm  # type: ignore[import-not-found]
+    except ImportError:
+        return
+    fn = getattr(mm, "throw_exception_if_processing_interrupted", None)
+    if callable(fn):
+        fn()
+
 
 def _to_numpy_image_batch(image: Any) -> np.ndarray:
     """Convert a ComfyUI IMAGE tensor (`[B, H, W, C]` or `[H, W, C]`) to a float32 NumPy batch."""
@@ -57,7 +157,7 @@ def _to_numpy_image_batch(image: Any) -> np.ndarray:
     return arr.astype(np.float32, copy=False)
 
 
-def tensor_to_png_bytes(image: Any) -> list[bytes]:
+def tensor_to_png_bytes(image: Any, *, strip_alpha: bool = False) -> list[bytes]:
     """Encode every frame in a ComfyUI IMAGE tensor batch as PNG bytes."""
     batch = _to_numpy_image_batch(image)
     encoded: list[bytes] = []
@@ -69,7 +169,7 @@ def tensor_to_png_bytes(image: Any) -> list[bytes]:
             pil_img = Image.fromarray(uint8[:, :, 0], mode="L").convert("RGB")
         elif channels == 3:
             pil_img = Image.fromarray(uint8, mode="RGB")
-        elif channels == 4:
+        elif channels == 4 and not strip_alpha:
             pil_img = Image.fromarray(uint8, mode="RGBA")
         else:
             pil_img = Image.fromarray(uint8[:, :, :3], mode="RGB")
@@ -116,15 +216,6 @@ def _parse_extra_input(extra_input_json: str) -> dict[str, Any]:
     return parsed
 
 
-def _normalize_image_resolution(model: str, resolution: str) -> Optional[str]:
-    if not resolution or resolution == "default":
-        return None
-    if model == "nano-banana-2.1":
-        mapping = {"1k": "1K", "2k": "2K", "4k": "4K"}
-        return mapping.get(resolution.lower(), resolution)
-    return resolution
-
-
 def _default_video_output_dir(output_dir: str) -> Path:
     custom = (output_dir or "").strip()
     if custom:
@@ -162,8 +253,155 @@ def _assert_task_succeeded(task: dict[str, Any]) -> list[str]:
     return [str(u) for u in urls]
 
 
+def _validate_and_build_image_input(
+    *,
+    model: str,
+    prompt: str,
+    aspect_ratio: str,
+    resolution: str,
+    output_format: str,
+    image_count: int,
+    extra: dict[str, Any],
+) -> dict[str, Any]:
+    spec = IMAGE_MODEL_SPECS.get(model)
+    payload: dict[str, Any] = {}
+
+    clean_prompt = (prompt or "").strip()
+    if clean_prompt:
+        payload["prompt"] = clean_prompt
+    elif spec and spec["requires_prompt"] and "prompt" not in extra:
+        raise ValueError(f"Model '{model}' requires a non-empty prompt.")
+
+    if aspect_ratio and aspect_ratio != "default":
+        if spec and aspect_ratio not in spec["aspect_ratios"]:
+            allowed = ", ".join(sorted(spec["aspect_ratios"]))
+            raise ValueError(f"Model '{model}' does not support aspect_ratio '{aspect_ratio}' (allowed: {allowed}).")
+        payload["aspect_ratio"] = aspect_ratio
+
+    if resolution and resolution != "default":
+        if spec:
+            mapped = spec["resolutions"].get(resolution.lower())
+            if not mapped:
+                allowed = ", ".join(sorted(spec["resolutions"].values()))
+                raise ValueError(f"Model '{model}' does not support resolution '{resolution}' (allowed: {allowed}).")
+            payload["resolution"] = mapped
+        else:
+            payload["resolution"] = resolution
+
+    if output_format and output_format != "default":
+        if spec and output_format not in spec["output_formats"]:
+            allowed = ", ".join(sorted(spec["output_formats"]))
+            raise ValueError(f"Model '{model}' does not support output_format '{output_format}' (allowed: {allowed}).")
+        payload["output_format"] = output_format
+
+    if spec and image_count > spec["max_images"]:
+        raise ValueError(f"Model '{model}' accepts at most {spec['max_images']} input images (got {image_count}).")
+
+    payload.update(extra)
+
+    if spec and payload.get("background") == "transparent":
+        if payload.get("output_format") == "jpg":
+            raise ValueError("Transparent background cannot be combined with output_format 'jpg'.")
+        if spec["transparent_needs_single_input"]:
+            total_imgs = image_count + (len(payload["image_urls"]) if isinstance(payload.get("image_urls"), list) else 0)
+            if total_imgs != 1:
+                raise ValueError(f"Model '{model}' with transparent background requires exactly 1 PNG input image.")
+            if payload.get("output_format") not in ("png", "webp"):
+                raise ValueError(f"Model '{model}' with transparent background requires output_format 'png' or 'webp'.")
+
+    return payload
+
+
+def _validate_and_build_video_input(
+    *,
+    model: str,
+    prompt: str,
+    duration: int,
+    resolution: str,
+    aspect_ratio: str,
+    generate_audio: bool,
+    has_first_frame: bool,
+    has_last_frame: bool,
+    seed: int,
+    extra: dict[str, Any],
+) -> dict[str, Any]:
+    if has_last_frame and not has_first_frame:
+        raise ValueError("last_frame requires first_frame to be connected.")
+
+    spec = VIDEO_MODEL_SPECS.get(model)
+    is_draft_finalize = bool(extra.get("draft_task_id"))
+    if is_draft_finalize:
+        if spec and not spec["supports_draft"]:
+            raise ValueError(f"Model '{model}' does not support draft_task_id.")
+        if has_first_frame or has_last_frame:
+            raise ValueError("draft_task_id cannot be combined with first_frame or last_frame.")
+        payload: dict[str, Any] = dict(extra)
+        if resolution and resolution != "default":
+            payload["resolution"] = resolution
+        if payload.get("resolution") not in ("1080p", "4k"):
+            raise ValueError("seedance-2.5 draft_task_id requires resolution '1080p' or '4k'.")
+        return payload
+
+    if has_first_frame and any(f in extra for f in _REFERENCE_MEDIA_FIELDS):
+        raise ValueError("first_frame (image_urls) cannot be combined with reference_images/reference_videos/reference_audios.")
+
+    payload = {}
+    clean_prompt = (prompt or "").strip()
+    if clean_prompt:
+        payload["prompt"] = clean_prompt
+
+    is_edit_mode = extra.get("omni_reference_task_type") == "edit"
+    if not is_edit_mode or duration == -1:
+        dur = int(duration)
+        if spec:
+            if dur != -1 and not (spec["min_duration"] <= dur <= spec["max_duration"]):
+                raise ValueError(
+                    f"Model '{model}' requires duration -1 or {spec['min_duration']}..{spec['max_duration']} seconds (got {dur})."
+                )
+        payload["duration"] = dur
+
+    payload["generate_audio"] = bool(generate_audio)
+
+    if resolution and resolution != "default":
+        if spec and resolution not in spec["resolutions"]:
+            allowed = ", ".join(sorted(spec["resolutions"]))
+            raise ValueError(f"Model '{model}' does not support resolution '{resolution}' (allowed: {allowed}).")
+        payload["resolution"] = resolution
+
+    if aspect_ratio and aspect_ratio != "default":
+        if spec and aspect_ratio not in spec["aspect_ratios"]:
+            allowed = ", ".join(sorted(spec["aspect_ratios"]))
+            raise ValueError(f"Model '{model}' does not support aspect_ratio '{aspect_ratio}' (allowed: {allowed}).")
+        payload["aspect_ratio"] = aspect_ratio
+
+    if seed >= 0:
+        payload["seed"] = int(seed)
+
+    payload.update(extra)
+
+    if spec and payload.get("draft") is True and payload.get("resolution") != "480p":
+        raise ValueError("seedance-2.5 draft mode requires resolution '480p'.")
+
+    has_any_driver = bool(
+        payload.get("prompt")
+        or has_first_frame
+        or payload.get("image_urls")
+        or any(payload.get(f) for f in _REFERENCE_MEDIA_FIELDS)
+        or payload.get("reference_document")
+        or payload.get("reference_webpage")
+    )
+    if not has_any_driver:
+        raise ValueError("Provide a prompt, first_frame, or reference media in extra_input_json.")
+
+    return payload
+
+
 class NSFWAPIGenerateImage:
-    """Generate or edit images via NSFW API (`/api/v1/tasks`) with automatic PNG upload."""
+    """Generate or edit images via NSFW API (`/api/v1/tasks`) with automatic PNG upload.
+
+    Credentials are read strictly from `NSFWAPI_KEY` (or `~/.config/nsfwapi/api_key`)
+    and never stored in workflow JSON.
+    """
 
     CATEGORY = "NSFW API"
     RETURN_TYPES = ("IMAGE", "STRING", "STRING")
@@ -188,24 +426,15 @@ class NSFWAPIGenerateImage:
                 ),
                 "resolution": (
                     ["default", "1k", "1.5k", "2k", "4k"],
-                    {"default": "2k"},
+                    {"default": "default"},
                 ),
                 "output_format": (
-                    ["png", "jpg", "webp"],
-                    {"default": "png"},
+                    ["default", "png", "jpg", "webp"],
+                    {"default": "default"},
                 ),
             },
             "optional": {
                 "image": ("IMAGE",),
-                "api_key": (
-                    "STRING",
-                    {
-                        "default": "",
-                        "multiline": False,
-                        "tooltip": "Leave blank to read NSFWAPI_KEY from environment (recommended so keys stay out of workflow JSON).",
-                    },
-                ),
-                "base_url": ("STRING", {"default": DEFAULT_BASE_URL}),
                 "custom_model": (
                     "STRING",
                     {
@@ -231,66 +460,81 @@ class NSFWAPIGenerateImage:
         model: str,
         prompt: str,
         aspect_ratio: str = "default",
-        resolution: str = "2k",
-        output_format: str = "png",
+        resolution: str = "default",
+        output_format: str = "default",
         image: Any = None,
-        api_key: str = "",
-        base_url: str = DEFAULT_BASE_URL,
         custom_model: str = "",
         extra_input_json: str = "",
         poll_interval_sec: float = 2.0,
         timeout_sec: float = 300.0,
         _client: Optional[NsfwApiClient] = None,
     ) -> tuple[Any, str, str]:
+        check_comfy_interrupted()
         selected_model = (custom_model or "").strip() or model
-        client = _client or NsfwApiClient(api_key=api_key, base_url=base_url)
+        extra = _parse_extra_input(extra_input_json)
+        png_list = tensor_to_png_bytes(image) if image is not None else []
 
-        input_payload: dict[str, Any] = {"prompt": prompt}
-        if aspect_ratio and aspect_ratio != "default":
-            input_payload["aspect_ratio"] = aspect_ratio
-        norm_res = _normalize_image_resolution(selected_model, resolution)
-        if norm_res:
-            input_payload["resolution"] = norm_res
-        if output_format:
-            input_payload["output_format"] = output_format
+        input_payload = _validate_and_build_image_input(
+            model=selected_model,
+            prompt=prompt,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            output_format=output_format,
+            image_count=len(png_list),
+            extra=extra,
+        )
 
-        if image is not None:
-            png_list = tensor_to_png_bytes(image)
+        client = _client or NsfwApiClient()
+        deadline = time.monotonic() + timeout_sec
+
+        if png_list:
             uploaded_urls: list[str] = []
             for idx, png_bytes in enumerate(png_list):
+                check_comfy_interrupted()
                 uploaded = client.upload_bytes(
                     png_bytes,
                     filename=f"input_{idx}.png",
                     content_type="image/png",
                     model=selected_model,
                     field="image_urls",
+                    deadline=deadline,
                 )
                 uploaded_urls.append(str(uploaded["url"]))
             input_payload["image_urls"] = uploaded_urls
 
-        extra = _parse_extra_input(extra_input_json)
-        input_payload.update(extra)
-
+        check_comfy_interrupted()
         created = client.create_task(
             selected_model,
             input_payload,
             idempotency_key=f"comfy-img-{uuid.uuid4().hex}",
+            deadline=deadline,
         )
         task_id = str(created["id"])
         final_task = (
             created
             if created.get("status") in ("success", "fail")
-            else client.wait_task(task_id, poll_interval=poll_interval_sec, timeout=timeout_sec)
+            else client.wait_task(
+                task_id,
+                poll_interval=poll_interval_sec,
+                timeout=timeout_sec,
+                deadline=deadline,
+                check_cancelled=check_comfy_interrupted,
+            )
         )
         urls = _assert_task_succeeded(final_task)
 
-        downloaded = [client.download_bytes(u) for u in urls]
+        check_comfy_interrupted()
+        downloaded = [client.download_bytes(u, deadline=deadline) for u in urls]
         tensor = image_bytes_to_tensor(downloaded)
         return (tensor, urls[0], task_id)
 
 
 class NSFWAPIGenerateVideo:
-    """Generate text-to-video or image-to-video clips via NSFW API (`/api/v1/tasks`)."""
+    """Generate text-to-video or image-to-video clips via NSFW API (`/api/v1/tasks`).
+
+    Credentials are read strictly from `NSFWAPI_KEY` (or `~/.config/nsfwapi/api_key`)
+    and never stored in workflow JSON.
+    """
 
     CATEGORY = "NSFW API"
     RETURN_TYPES = ("STRING", "STRING", "STRING")
@@ -314,18 +558,18 @@ class NSFWAPIGenerateVideo:
                     {
                         "default": 5,
                         "min": -1,
-                        "max": 20,
+                        "max": 30,
                         "step": 1,
-                        "tooltip": "Duration in seconds, or -1 to let supported models decide automatically.",
+                        "tooltip": "Duration in seconds (Seedance: 4-15 or 4-30; Wan: 2-30), or -1 for automatic.",
                     },
                 ),
                 "resolution": (
                     ["default", "480p", "720p", "1080p", "4k"],
-                    {"default": "720p"},
+                    {"default": "default"},
                 ),
                 "aspect_ratio": (
                     ["default", "adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
-                    {"default": "16:9"},
+                    {"default": "default"},
                 ),
                 "generate_audio": ("BOOLEAN", {"default": True}),
             },
@@ -340,15 +584,6 @@ class NSFWAPIGenerateVideo:
                         "tooltip": "Directory to save the downloaded video file. Defaults to ComfyUI's output directory.",
                     },
                 ),
-                "api_key": (
-                    "STRING",
-                    {
-                        "default": "",
-                        "multiline": False,
-                        "tooltip": "Leave blank to read NSFWAPI_KEY from environment (recommended so keys stay out of workflow JSON).",
-                    },
-                ),
-                "base_url": ("STRING", {"default": DEFAULT_BASE_URL}),
                 "custom_model": ("STRING", {"default": ""}),
                 "extra_input_json": ("STRING", {"default": "", "multiline": True}),
                 "poll_interval_sec": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 60.0, "step": 1.0}),
@@ -361,79 +596,91 @@ class NSFWAPIGenerateVideo:
         model: str,
         prompt: str,
         duration: int = 5,
-        resolution: str = "720p",
-        aspect_ratio: str = "16:9",
+        resolution: str = "default",
+        aspect_ratio: str = "default",
         generate_audio: bool = True,
         first_frame: Any = None,
         last_frame: Any = None,
         seed: int = -1,
         output_dir: str = "",
-        api_key: str = "",
-        base_url: str = DEFAULT_BASE_URL,
         custom_model: str = "",
         extra_input_json: str = "",
         poll_interval_sec: float = 5.0,
         timeout_sec: float = 900.0,
         _client: Optional[NsfwApiClient] = None,
     ) -> tuple[str, str, str]:
-        if last_frame is not None and first_frame is None:
-            raise ValueError("last_frame requires first_frame to be connected.")
-
+        check_comfy_interrupted()
         selected_model = (custom_model or "").strip() or model
-        client = _client or NsfwApiClient(api_key=api_key, base_url=base_url)
+        extra = _parse_extra_input(extra_input_json)
 
-        input_payload: dict[str, Any] = {
-            "prompt": prompt,
-            "duration": int(duration),
-            "generate_audio": bool(generate_audio),
-        }
-        if resolution and resolution != "default":
-            input_payload["resolution"] = resolution
-        if aspect_ratio and aspect_ratio != "default":
-            input_payload["aspect_ratio"] = aspect_ratio
-        if seed >= 0:
-            input_payload["seed"] = int(seed)
+        input_payload = _validate_and_build_video_input(
+            model=selected_model,
+            prompt=prompt,
+            duration=duration,
+            resolution=resolution,
+            aspect_ratio=aspect_ratio,
+            generate_audio=generate_audio,
+            has_first_frame=first_frame is not None,
+            has_last_frame=last_frame is not None,
+            seed=seed,
+            extra=extra,
+        )
+
+        spec = VIDEO_MODEL_SPECS.get(selected_model)
+        strip_alpha = bool(spec and spec["strip_alpha"])
+        client = _client or NsfwApiClient()
+        deadline = time.monotonic() + timeout_sec
 
         if first_frame is not None:
-            first_png = tensor_to_png_bytes(first_frame)[0]
+            check_comfy_interrupted()
+            first_png = tensor_to_png_bytes(first_frame, strip_alpha=strip_alpha)[0]
             uploaded_first = client.upload_bytes(
                 first_png,
                 filename="first_frame.png",
                 content_type="image/png",
                 model=selected_model,
                 field="image_urls",
+                deadline=deadline,
             )
             input_payload["image_urls"] = [str(uploaded_first["url"])]
 
         if last_frame is not None:
-            last_png = tensor_to_png_bytes(last_frame)[0]
+            check_comfy_interrupted()
+            last_png = tensor_to_png_bytes(last_frame, strip_alpha=strip_alpha)[0]
             uploaded_last = client.upload_bytes(
                 last_png,
                 filename="last_frame.png",
                 content_type="image/png",
                 model=selected_model,
                 field="last_image",
+                deadline=deadline,
             )
             input_payload["last_image"] = str(uploaded_last["url"])
 
-        extra = _parse_extra_input(extra_input_json)
-        input_payload.update(extra)
-
+        check_comfy_interrupted()
         created = client.create_task(
             selected_model,
             input_payload,
             idempotency_key=f"comfy-vid-{uuid.uuid4().hex}",
+            deadline=deadline,
         )
         task_id = str(created["id"])
         final_task = (
             created
             if created.get("status") in ("success", "fail")
-            else client.wait_task(task_id, poll_interval=poll_interval_sec, timeout=timeout_sec)
+            else client.wait_task(
+                task_id,
+                poll_interval=poll_interval_sec,
+                timeout=timeout_sec,
+                deadline=deadline,
+                check_cancelled=check_comfy_interrupted,
+            )
         )
         urls = _assert_task_succeeded(final_task)
         video_url = urls[0]
 
-        video_bytes = client.download_bytes(video_url)
+        check_comfy_interrupted()
+        video_bytes = client.download_bytes(video_url, deadline=deadline)
         target_dir = _default_video_output_dir(output_dir)
         safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in task_id)
         ext = _video_extension_from_url(video_url)
