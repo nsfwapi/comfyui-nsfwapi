@@ -351,6 +351,23 @@ def _validate_and_build_video_input(
             raise ValueError(f"Model '{model}' does not support draft_task_id.")
         if has_first_frame or has_last_frame:
             raise ValueError("draft_task_id cannot be combined with first_frame or last_frame.")
+        forbidden_with_draft = (
+            "prompt",
+            "image_urls",
+            "last_image",
+            "duration",
+            "aspect_ratio",
+            "generate_audio",
+            "seed",
+            "omni_reference_task_type",
+            "draft",
+            *_REFERENCE_MEDIA_FIELDS,
+        )
+        bad_fields = [k for k in forbidden_with_draft if k in extra]
+        if bad_fields:
+            raise ValueError(
+                f"seedance-2.5 draft_task_id cannot be combined with: {', '.join(bad_fields)}."
+            )
         payload: dict[str, Any] = {}
         if resolution and resolution != "default":
             payload["resolution"] = resolution

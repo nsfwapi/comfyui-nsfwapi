@@ -138,8 +138,10 @@ def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
     """Best-effort tighten the underlying socket timeout before each streamed read."""
     if remaining <= 0:
         return
+    fp = getattr(resp, "fp", None)
     candidates = [
-        getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None),
+        getattr(getattr(fp, "raw", None), "_sock", None),
+        getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None),
         getattr(getattr(resp, "raw", None), "_sock", None),
         getattr(resp, "_sock", None),
     ]
@@ -160,7 +162,11 @@ def _read_stream_with_deadline(
     timeout_message: str = "NSFW API request timed out.",
     chunk_size: int = 65536,
 ) -> bytes:
-    """Read an HTTP response stream in chunks while enforcing deadline and cancellation."""
+    """Read an HTTP response stream incrementally (`read1` when available) with deadline enforcement."""
+    read_fn = getattr(resp, "read1", None)
+    if not callable(read_fn):
+        read_fn = resp.read
+
     chunks: list[bytes] = []
     while True:
         if check_cancelled is not None:
@@ -171,7 +177,7 @@ def _read_stream_with_deadline(
                 raise NsfwApiNodeError(timeout_message, status=0, code="timeout")
             _set_response_socket_timeout(resp, left)
         try:
-            chunk = resp.read(chunk_size)
+            chunk = read_fn(chunk_size)
         except TypeError:
             # Compatibility fallback for simple test mocks with zero-arg read()
             chunk = resp.read()
@@ -261,7 +267,15 @@ class NsfwApiClient:
         except NsfwApiNodeError:
             raise
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            try:
+                raw = _read_stream_with_deadline(
+                    exc,
+                    eff_deadline=eff_deadline,
+                    check_cancelled=check_cancelled,
+                    timeout_message="NSFW API request timed out.",
+                )
+            except (TimeoutError, socket.timeout) as timeout_exc:
+                raise NsfwApiNodeError("NSFW API request timed out.", status=0, code="timeout") from timeout_exc
             raise _parse_error_payload(exc.code, raw) from exc
         except (TimeoutError, socket.timeout) as exc:
             raise NsfwApiNodeError("NSFW API request timed out.", status=0, code="timeout") from exc

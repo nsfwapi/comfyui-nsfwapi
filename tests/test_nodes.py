@@ -194,6 +194,23 @@ def test_model_schema_validation_prevents_422_combinations() -> None:
             extra_input_json='{"reference_images": ["https://example.com/ref.png"]}',
             _client=guard_client,
         )
+    # Seedance 2.5 draft_task_id forbids duration, prompt, etc.
+    with pytest.raises(ValueError, match="duration"):
+        vid_node.generate(
+            model="seedance-2.5",
+            prompt="",
+            resolution="1080p",
+            extra_input_json='{"draft_task_id": "task_draft123", "duration": 5}',
+            _client=guard_client,
+        )
+    with pytest.raises(ValueError, match="prompt"):
+        vid_node.generate(
+            model="seedance-2.5",
+            prompt="",
+            resolution="1080p",
+            extra_input_json='{"draft_task_id": "task_draft123", "prompt": "not allowed"}',
+            _client=guard_client,
+        )
     assert called is False
 
 
@@ -435,3 +452,69 @@ def test_slow_chunked_response_and_download_timeout() -> None:
         dl_client.download_bytes("https://cdn.nsfwapi.io/results/clip.mp4", timeout=0.025)
     assert exc_dl.value.code == "timeout"
     assert dl_resp._sock.timeouts and dl_resp._sock.timeouts[0] <= 0.03
+
+
+def test_loopback_slow_200_and_422_responses_timeout_promptly() -> None:
+    import socket
+    import threading
+
+    def run_slow_server(status_line: bytes, first_chunk: bytes) -> tuple[int, threading.Event, threading.Thread]:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        stop_evt = threading.Event()
+
+        def serve() -> None:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(
+                        status_line
+                        + b"\r\nContent-Type: application/json\r\nContent-Length: 128\r\n\r\n"
+                        + first_chunk
+                    )
+                    # Drip tiny chunks slowly past the client's total deadline
+                    for _ in range(30):
+                        if stop_evt.wait(0.03):
+                            break
+                        try:
+                            conn.sendall(b" ")
+                        except OSError:
+                            break
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        return port, stop_evt, t
+
+    # 1. Slow dripping 200 OK body
+    port_200, stop_200, t_200 = run_slow_server(b"HTTP/1.1 200 OK", b'{"id":"task_1",')
+    try:
+        client = NsfwApiClient("sk-comfy", base_url=f"http://127.0.0.1:{port_200}", timeout=0.08)
+        t0 = time.monotonic()
+        with pytest.raises(NsfwApiNodeError) as exc_200:
+            client.get_task("task_1")
+        assert exc_200.value.code == "timeout"
+        assert (time.monotonic() - t0) < 0.4
+    finally:
+        stop_200.set()
+        t_200.join(timeout=1.0)
+
+    # 2. Slow dripping 422 error body
+    port_422, stop_422, t_422 = run_slow_server(b"HTTP/1.1 422 Unprocessable Entity", b'{"error":{"code":')
+    try:
+        client = NsfwApiClient("sk-comfy", base_url=f"http://127.0.0.1:{port_422}", timeout=0.08)
+        t1 = time.monotonic()
+        with pytest.raises(NsfwApiNodeError) as exc_422:
+            client.create_task("seedream-5.5", {"prompt": "test"})
+        assert exc_422.value.code == "timeout"
+        assert (time.monotonic() - t1) < 0.4
+    finally:
+        stop_422.set()
+        t_422.join(timeout=1.0)
