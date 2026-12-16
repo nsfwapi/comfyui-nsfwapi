@@ -1,0 +1,29 @@
+[project]
+name = "comfyui-nsfwapi"
+version = "0.1.0"
+description = "ComfyUI custom nodes for NSFW API (nsfwapi.io) — cloud image and video generation with automatic input uploads."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [
+  { name = "NSFW API", email = "support@nsfwapi.io" },
+]
+dependencies = [
+  "numpy>=1.24.0",
+  "Pillow>=10.0.0",
+]
+
+[project.urls]
+Homepage = "https://nsfwapi.io"
+Documentation = "https://nsfwapi.io/docs"
+Repository = "https://github.com/nsfwapi/comfyui-nsfwapi"
+Issues = "https://github.com/nsfwapi/comfyui-nsfwapi/issues"
+
+[tool.comfy]
+PublisherId = "nsfwapi"
+DisplayName = "ComfyUI NSFW API"
+Icon = ""
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
