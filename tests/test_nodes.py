@@ -214,7 +214,11 @@ def test_model_schema_validation_prevents_422_combinations() -> None:
     assert called is False
 
 
-def test_generate_image_node_with_img2img_upload() -> None:
+@pytest.mark.parametrize(
+    "model,expected_resolution",
+    [("seedream-5.5", "2k"), ("nano-banana-2.1", "2K")],  # Include legacy widget casing.
+)
+def test_generate_image_node_with_img2img_upload(model: str, expected_resolution: str) -> None:
     output_png = _make_png(12, 8, (10, 200, 50))
     polls = 0
 
@@ -232,8 +236,8 @@ def test_generate_image_node_with_img2img_upload() -> None:
             )
         if method == "POST" and url.endswith("/api/v1/tasks"):
             payload = json.loads(req.data.decode("utf-8"))
-            assert payload["model"] == "nano-banana-2.1"
-            assert payload["input"]["resolution"] == "2K"
+            assert payload["model"] == model
+            assert payload["input"]["resolution"] == expected_resolution
             assert payload["input"]["image_urls"] == ["https://cdn.nsfwapi.io/inputs/usr_1/file_1.png"]
             return FakeHttpResponse(json.dumps({"id": "task_img_1", "status": "waiting"}).encode("utf-8"))
         if method == "GET" and url.endswith("/api/v1/tasks/task_img_1"):
@@ -259,7 +263,7 @@ def test_generate_image_node_with_img2img_upload() -> None:
     input_tensor = np.full((1, 4, 4, 3), 0.25, dtype=np.float32)
 
     out_tensor, out_url, task_id = node.generate(
-        model="nano-banana-2.1",
+        model=model,
         prompt="a futuristic skyline",
         aspect_ratio="3:2",
         resolution="2k",
@@ -276,7 +280,8 @@ def test_generate_image_node_with_img2img_upload() -> None:
     assert task_id == "task_img_1"
 
 
-def test_generate_video_node_wan_strips_alpha_and_downloads(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model", ["wan-3.0", "wan-3.0-prime"])
+def test_generate_video_node_wan_strips_alpha_and_downloads(tmp_path: Path, model: str) -> None:
     fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
 
     def opener(req: Any, timeout: float = 60.0) -> FakeHttpResponse:
@@ -288,14 +293,17 @@ def test_generate_video_node_wan_strips_alpha_and_downloads(tmp_path: Path) -> N
             end = req.data.index(b"\r\n------nsfwapi-", start)
             with Image.open(io.BytesIO(req.data[start:end])) as uploaded_img:
                 assert uploaded_img.mode == "RGB"
-            return FakeHttpResponse(
-                json.dumps({"id": "file_v1", "url": "https://cdn.nsfwapi.io/inputs/usr_1/first.png"}).encode("utf-8")
-            )
+            field = "last_image" if b'filename="last_frame.png"' in req.data else "image_urls"
+            assert f'name="field"\r\n\r\n{field}'.encode() in req.data
+            url = f"https://cdn.nsfwapi.io/inputs/usr_1/{field}.png"
+            return FakeHttpResponse(json.dumps({"id": f"file_{field}", "url": url}).encode(), status=201)
         if method == "POST" and url.endswith("/api/v1/tasks"):
             payload = json.loads(req.data.decode("utf-8"))
-            assert payload["model"] == "wan-3.0"
+            assert payload["model"] == model
             assert payload["input"]["duration"] == 3
-            assert payload["input"]["image_urls"] == ["https://cdn.nsfwapi.io/inputs/usr_1/first.png"]
+            assert payload["input"]["image_urls"] == ["https://cdn.nsfwapi.io/inputs/usr_1/image_urls.png"]
+            assert payload["input"]["last_image"] == "https://cdn.nsfwapi.io/inputs/usr_1/last_image.png"
+            assert "return_last_frame" not in payload["input"]
             return FakeHttpResponse(json.dumps({"id": "task_vid_1", "status": "waiting"}).encode("utf-8"))
         if method == "GET" and url.endswith("/api/v1/tasks/task_vid_1"):
             return FakeHttpResponse(
@@ -313,16 +321,17 @@ def test_generate_video_node_wan_strips_alpha_and_downloads(tmp_path: Path) -> N
 
     client = NsfwApiClient("sk-comfy", opener=opener)
     node = NSFWAPIGenerateVideo()
-    rgba_frame = np.full((1, 4, 4, 4), 0.5, dtype=np.float32)
+    rgba_frame = np.full((1, 240, 240, 4), 0.5, dtype=np.float32)
 
     video_path, video_url, task_id = node.generate(
-        model="wan-3.0",
+        model=model,
         prompt="slow pan across a misty harbor",
         duration=3,
         resolution="1080p",
         aspect_ratio="adaptive",
         generate_audio=True,
         first_frame=rgba_frame,
+        last_frame=rgba_frame,
         output_dir=str(tmp_path),
         poll_interval_sec=0.01,
         timeout_sec=10.0,
@@ -518,3 +527,83 @@ def test_loopback_slow_200_and_422_responses_timeout_promptly() -> None:
     finally:
         stop_422.set()
         t_422.join(timeout=1.0)
+
+
+@pytest.mark.parametrize("resolution", ["1080p", "4k"])
+def test_seedance_draft_and_final_inputs(tmp_path: Path, resolution: str) -> None:
+    clip = "https://cdn.nsfwapi.io/results/clip.mp4"
+    inputs = []
+
+    def opener(req: Any, timeout: float) -> FakeHttpResponse:
+        if req.get_method() == "POST":
+            inputs.append(json.loads(req.data)["input"])
+            task_id = "task_example" if len(inputs) == 1 else "task_final"
+            return FakeHttpResponse(json.dumps({"id": task_id, "status": "waiting"}).encode(), status=201)
+        if req.full_url.endswith(("/tasks/task_example", "/tasks/task_final")):
+            output: dict[str, Any] = {"urls": [clip]}
+            if req.full_url.endswith("/task_final"):
+                output["last_frame_url"] = "https://cdn.nsfwapi.io/results/frame.png"
+            return FakeHttpResponse(json.dumps({"status": "success", "output": output}).encode())
+        assert req.full_url == clip
+        return FakeHttpResponse(b"video")
+
+    client = NsfwApiClient("sk-comfy", opener=opener)
+    node = NSFWAPIGenerateVideo()
+    _, _, draft_id = node.generate(
+        model="seedance-2.5", prompt="a paper boat", resolution="480p",
+        extra_input_json='{"draft":true}', output_dir=str(tmp_path), _client=client,
+    )
+    result = node.generate(
+        model="seedance-2.5", prompt="ignored", resolution=resolution, seed=42, aspect_ratio="16:9",
+        extra_input_json=json.dumps({"draft_task_id": draft_id, "return_last_frame": True}),
+        output_dir=str(tmp_path), _client=client,
+    )
+    assert inputs == [
+        {"prompt": "a paper boat", "duration": 5, "generate_audio": True, "resolution": "480p", "draft": True},
+        {"resolution": resolution, "draft_task_id": "task_example", "return_last_frame": True},
+    ]
+    assert result[1:] == (clip, "task_final")
+
+
+def test_layers_custom_model_returns_rgb_batch_and_first_url() -> None:
+    urls = [f"https://cdn.nsfwapi.io/results/{i}.png" for i in range(2)]
+    source = "https://example.com/poster.png"
+    overlay = tensor_to_png_bytes(np.zeros((1, 3, 4, 4), dtype=np.float32))[0]
+
+    def opener(req: Any, timeout: float) -> FakeHttpResponse:
+        if req.get_method() == "POST":
+            assert json.loads(req.data) == {
+                "model": "seedream-5.5-layers",
+                "input": {"image_urls": [source], "max_images": 6, "text_recognition": True},
+            }
+            return FakeHttpResponse(b'{"id":"task_layers","status":"waiting"}', status=201)
+        if req.full_url.endswith("/tasks/task_layers"):
+            layers = [{"url": url, "z_index": i} for i, url in enumerate(urls)]
+            output = {"urls": urls, "layers": layers}
+            return FakeHttpResponse(json.dumps({"status": "success", "output": output}).encode())
+        return FakeHttpResponse({urls[0]: _make_png(), urls[1]: overlay}[req.full_url])
+
+    images, first_url, task_id = NSFWAPIGenerateImage().generate(
+        model="seedream-5.5", custom_model="seedream-5.5-layers", prompt="",
+        extra_input_json=json.dumps({"image_urls": [source], "max_images": 6, "text_recognition": True}),
+        _client=NsfwApiClient("sk-comfy", opener=opener),
+    )
+    assert images.shape == (2, 6, 8, 3)
+    assert (first_url, task_id) == (urls[0], "task_layers")
+
+
+def test_reexecuting_after_create_timeout_sends_a_new_key() -> None:
+    keys = []
+
+    def opener(req: Any, timeout: float) -> FakeHttpResponse:
+        assert req.get_method() == "POST" and req.full_url.endswith("/tasks")
+        keys.append(req.get_header("Idempotency-key"))
+        raise TimeoutError
+
+    client = NsfwApiClient("sk-comfy", opener=opener)
+    node = NSFWAPIGenerateImage()
+    for _ in range(2):
+        with pytest.raises(NsfwApiNodeError) as exc:
+            node.generate(model="seedream-5.5", prompt="a paper boat", resolution="2k", _client=client)
+        assert exc.value.code == "timeout"
+    assert len(keys) == 2 and all(keys) and keys[0] != keys[1]
