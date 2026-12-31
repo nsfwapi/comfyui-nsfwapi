@@ -30,6 +30,7 @@ from nodes import (  # noqa: E402
     NODE_DISPLAY_NAME_MAPPINGS,
     NSFWAPIGenerateImage,
     NSFWAPIGenerateVideo,
+    _validate_and_build_video_input,
     image_bytes_to_tensor,
     tensor_to_png_bytes,
 )
@@ -607,3 +608,28 @@ def test_reexecuting_after_create_timeout_sends_a_new_key() -> None:
             node.generate(model="seedream-5.5", prompt="a paper boat", resolution="2k", _client=client)
         assert exc.value.code == "timeout"
     assert len(keys) == 2 and all(keys) and keys[0] != keys[1]
+
+
+@pytest.mark.parametrize("model", ["happywan", "happywan-prime"])
+def test_happywan_video_inputs(model: str) -> None:
+    args = dict(model=model, prompt="", duration=45, resolution="1080p", aspect_ratio="default",
+                generate_audio=False, has_first_frame=False, has_last_frame=True, seed=-1, extra={})
+    build = _validate_and_build_video_input
+    assert build(**args) == {"duration": 45, "resolution": "1080p", "generate_audio": False}
+    refs = {"reference_videos": ["https://example.org/ref.mp4"]}
+    for patch in [{"duration": 46}, {"extra": refs}, {"seed": 1}, {"extra": {"seed": 1}},
+                  {"resolution": "4k-hdr", "extra": {"output_format": "mov"}},
+                  {"resolution": "4k", "aspect_ratio": "DCI"}]:
+        with pytest.raises(ValueError):
+            build(**{**args, **patch})
+    args.update(has_last_frame=False, extra={**refs, "omni_reference_task_type": "edit"})
+    assert build(**args)["duration"] == -1
+    args.update(extra={**refs, "omni_reference_task_type": "extend", "reference_images": ["https://example.org/x.png"]})
+    with pytest.raises(ValueError):
+        build(**args)
+    args.update(prompt="A paper crane", resolution="4k-hdr", aspect_ratio="UHD", extra={})
+    if model == "happywan-prime":
+        assert build(**args)["resolution"] == "4k-hdr"
+    else:
+        with pytest.raises(ValueError):
+            build(**args)

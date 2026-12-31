@@ -70,8 +70,10 @@ Try `seedance-2.0` with **a paper boat drifting downstream**, `duration` 5 and `
 | `seedance-2.0` | 4–15 | 480p, 720p, 1080p, 4k |
 | `seedance-2.0-fast`, `seedance-2.0-mini` | 4–15 | 480p, 720p |
 | `wan-3.0`, `wan-3.0-prime` | 2–30 | 480p, 720p, 1080p |
+| `happywan` | 2–45 | 480p, 720p, 1080p |
+| `happywan-prime` | 2–45 | 480p, 720p, 1080p, 4k (SDR), 4k-hdr |
 
-**Frames** — Connect `first_frame` and optionally `last_frame`. Each socket uses only the first image in its batch. These become `image_urls` (one URL) and `last_image`. Do not duplicate them in JSON. The node strips alpha on connected Wan frames. Wan requires 240–8000 pixels per side, up to 20 MB per image.
+**Frames** — Connect `first_frame` and optionally `last_frame`. Both HappyWan versions also allow a last frame alone. Leave their seed at `-1`. Each socket uses only the first image in its batch. These become `image_urls` (one URL) and `last_image`. Do not duplicate them in JSON. The node strips alpha on connected Wan frames. Wan requires 240–8000 pixels per side, up to 20 MB per image.
 
 **References** — Disconnect both frames and omit `image_urls` and `last_image`. Supply public HTTPS URL arrays in `reference_images`, `reference_videos` or `reference_audios` via JSON. Check [clip lengths](https://nsfwapi.io/docs/video-generation#reference-media) and the [per-model counts](https://nsfwapi.io/docs/models).
 
@@ -79,7 +81,9 @@ Try `seedance-2.0` with **a paper boat drifting downstream**, `duration` 5 and `
 - On 2.5, `omni_reference_task_type` values `edit` and `extend` require `reference_videos`. Leave ratio at `default` or choose `adaptive`. For edits the node omits a positive duration widget value. Use `-1` or omit duration in JSON. Extensions use the normal duration range.
 - Wan accepts up to 10 images, 5 videos and 5 audio clips. Reference video totals at most 15 seconds, with input plus output at most 30 seconds. Use either `reference_document` or `reference_webpage` for a document or page URL. Omit `prompt_extend` or set it to `true` with either.
 
-**Outputs** — The three strings are `video_path` (saved under `output_dir` or ComfyUI's output directory), `video_url` (first URL) and `task_id`. Only Seedance 2.5 accepts video `output_format` (`mp4` or `mov`). On Seedance, `{"return_last_frame":true}` requests an optional `output.last_frame_url` in the task. Fetch it by ID. The video node has no last-frame output. **Both Wan models reject this option** even though they accept a last frame as input. Wan accepts a seed but does not return one.
+- HappyWan accepts up to 50 images, 10 videos and 10 audio clips. Audio and video each have a 45-second total limit. Use a video reference with adaptive ratio for edits or extensions. Edits set duration to `-1` and extensions allow only video references. Prime bills input seconds separately from output. UHD and DCI require Prime 4K without keyframes.
+
+**Outputs** — The three strings are `video_path` (saved under `output_dir` or ComfyUI's output directory), `video_url` (first URL) and `task_id`. Seedance 2.5 and HappyWan support `output_format` (`mp4` or `mov`). Prime 4K requires MP4. On Seedance and HappyWan, `{"return_last_frame":true}` requests an optional `output.last_frame_url` in the task. Fetch it by ID. The video node has no last-frame output. **Both Wan models reject this option** even though they accept a last frame as input. Wan accepts a seed but does not return one.
 
 ### Seedance 2.5 draft and final render
 

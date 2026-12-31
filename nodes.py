@@ -40,6 +40,8 @@ VIDEO_MODELS = [
     "seedance-2.0-mini",
     "wan-3.0",
     "wan-3.0-prime",
+    "happywan",
+    "happywan-prime",
 ]
 
 # Contract constraints mirrored from live NSFW API model schemas to catch invalid
@@ -110,6 +112,22 @@ VIDEO_MODEL_SPECS: dict[str, dict[str, Any]] = {
         "min_duration": 4,
         "max_duration": 15,
         "aspect_ratios": _VIDEO_RATIOS,
+        "strip_alpha": False,
+        "supports_draft": False,
+    },
+    "happywan": {
+        "resolutions": {"480p", "720p", "1080p"},
+        "min_duration": 2,
+        "max_duration": 45,
+        "aspect_ratios": _VIDEO_RATIOS,
+        "strip_alpha": False,
+        "supports_draft": False,
+    },
+    "happywan-prime": {
+        "resolutions": {"480p", "720p", "1080p", "4k", "4k-hdr"},
+        "min_duration": 2,
+        "max_duration": 45,
+        "aspect_ratios": _VIDEO_RATIOS | {"UHD", "DCI"},
         "strip_alpha": False,
         "supports_draft": False,
     },
@@ -341,7 +359,8 @@ def _validate_and_build_video_input(
     seed: int,
     extra: dict[str, Any],
 ) -> dict[str, Any]:
-    if has_last_frame and not has_first_frame:
+    happywan = model in {"happywan", "happywan-prime"}
+    if has_last_frame and not has_first_frame and not happywan:
         raise ValueError("last_frame requires first_frame to be connected.")
 
     spec = VIDEO_MODEL_SPECS.get(model)
@@ -383,7 +402,9 @@ def _validate_and_build_video_input(
         payload["prompt"] = clean_prompt
 
     is_edit_mode = extra.get("omni_reference_task_type") == "edit"
-    if not is_edit_mode or duration == -1:
+    if happywan and is_edit_mode:
+        payload["duration"] = -1
+    elif not is_edit_mode or duration == -1:
         payload["duration"] = int(duration)
 
     payload["generate_audio"] = bool(generate_audio)
@@ -404,9 +425,41 @@ def _validate_and_build_video_input(
         raise ValueError("Do not pass `last_image` in extra_input_json when `last_frame` is connected.")
 
     has_image_urls = has_first_frame or bool(payload.get("image_urls"))
-    if payload.get("last_image") and not has_image_urls:
+    has_last = has_last_frame or bool(payload.get("last_image"))
+    if happywan:
+        allowed = {
+            "prompt", "duration", "aspect_ratio", "resolution", "generate_audio",
+            "image_urls", "last_image", "output_format", "return_last_frame",
+            "omni_reference_task_type", *_REFERENCE_MEDIA_FIELDS,
+        }
+        unsupported = set(payload) - allowed
+        if unsupported:
+            raise ValueError(f"Unsupported HappyWan fields: {', '.join(sorted(unsupported))}.")
+        mode = payload.get("omni_reference_task_type", "auto")
+        if mode not in ("auto", "reference", "edit", "extend"):
+            raise ValueError("Unknown HappyWan reference mode.")
+        if mode == "reference" and not any(payload.get(k) for k in _REFERENCE_MEDIA_FIELDS):
+            raise ValueError("Reference mode requires reference media.")
+        if mode in ("edit", "extend"):
+            if not payload.get("reference_videos") or payload.get("aspect_ratio", "adaptive") != "adaptive":
+                raise ValueError("Edit and extend require reference_videos and adaptive aspect ratio.")
+            if mode == "edit" and payload.get("duration") != -1:
+                raise ValueError("HappyWan edit requires duration -1.")
+            if mode == "extend" and (payload.get("reference_images") or payload.get("reference_audios")):
+                raise ValueError("HappyWan extend accepts only video references.")
+        for field, count in (("image_urls", 1), ("reference_images", 50),
+                             ("reference_videos", 10), ("reference_audios", 10)):
+            if field in payload and (not isinstance(payload[field], list) or not 1 <= len(payload[field]) <= count):
+                raise ValueError(f"Expected 1 to {count} entries for {field}.")
+        four_k = payload.get("resolution") in ("4k", "4k-hdr")
+        if payload.get("aspect_ratio") in ("UHD", "DCI") and (not four_k or has_image_urls or has_last):
+            raise ValueError("UHD and DCI require 4K without keyframes.")
+        fmt = payload.get("output_format", "mp4")
+        if fmt not in ("mp4", "mov") or (four_k and fmt != "mp4"):
+            raise ValueError("Use mp4 or mov. HappyWan Prime 4K requires mp4.")
+    if payload.get("last_image") and not has_image_urls and not happywan:
         raise ValueError("last_image requires a first frame in image_urls / first_frame.")
-    if has_image_urls and any(payload.get(f) for f in _REFERENCE_MEDIA_FIELDS):
+    if (has_image_urls or has_last) and any(payload.get(f) for f in _REFERENCE_MEDIA_FIELDS):
         raise ValueError("first_frame (image_urls) cannot be combined with reference_images/reference_videos/reference_audios.")
 
     if spec:
@@ -437,6 +490,7 @@ def _validate_and_build_video_input(
     has_any_driver = bool(
         payload.get("prompt")
         or has_image_urls
+        or has_last
         or any(payload.get(f) for f in _REFERENCE_MEDIA_FIELDS)
         or payload.get("reference_document")
         or payload.get("reference_webpage")
@@ -609,17 +663,17 @@ class NSFWAPIGenerateVideo:
                     {
                         "default": 5,
                         "min": -1,
-                        "max": 30,
+                        "max": 45,
                         "step": 1,
-                        "tooltip": "Duration in seconds (Seedance: 4-15 or 4-30; Wan: 2-30), or -1 for automatic.",
+                        "tooltip": "Duration in seconds (Seedance: 4-15 or 4-30; Wan: 2-30; HappyWan: 2-45), or -1 for automatic.",
                     },
                 ),
                 "resolution": (
-                    ["default", "480p", "720p", "1080p", "4k"],
+                    ["default", "480p", "720p", "1080p", "4k", "4k-hdr"],
                     {"default": "default"},
                 ),
                 "aspect_ratio": (
-                    ["default", "adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+                    ["default", "adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "UHD", "DCI"],
                     {"default": "default"},
                 ),
                 "generate_audio": ("BOOLEAN", {"default": True}),
